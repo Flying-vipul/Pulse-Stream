@@ -16,6 +16,7 @@ public interface ContentService {
     // --- Public content browsing ---
     ContentResponse getAllContent(Integer pageNumber, Integer pageSize, String sortBy, String sortOrder);
     ContentResponse getContentByType(MediaType type, Integer pageNumber, Integer pageSize, String sortBy, String sortOrder);
+    ContentDTO getContentById(Long contentId);
 
     // --- Admin upload pipeline ---
     ContentDTO addStandaloneMovie(ContentDTO contentDTO, MultipartFile poster, MultipartFile banner, MultipartFile videoFile) throws Exception;
