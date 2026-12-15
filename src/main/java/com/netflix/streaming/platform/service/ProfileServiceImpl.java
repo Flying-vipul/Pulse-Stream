@@ -41,6 +41,14 @@ public class ProfileServiceImpl implements ProfileService {
     public ProfileDTO createProfile(String profileName, Authentication auth) {
         User user = resolveAuthenticatedUser(auth);
 
+        if (profileName == null || profileName.trim().isEmpty()) {
+            throw new APIException("Profile name cannot be blank.");
+        }
+        String trimmed = profileName.trim();
+        if (trimmed.length() > 25) {
+            throw new APIException("Profile name cannot exceed 25 characters.");
+        }
+
         List<Profile> existing = profileRepository.findByUser(user);
         if (existing.size() >= MAX_PROFILES) {
             throw new APIException("Maximum of " + MAX_PROFILES + " profiles allowed per account.");
@@ -48,18 +56,35 @@ public class ProfileServiceImpl implements ProfileService {
 
         Profile profile = new Profile();
         profile.setUser(user);
-        profile.setProfileName(profileName);
+        profile.setProfileName(trimmed);
         Profile saved = profileRepository.save(profile);
 
         return toDTO(saved);
     }
 
     @Override
-    @Transactional(readOnly = true)
+    @Transactional
     public ProfileResponse getUserProfiles(Authentication auth) {
         User user = resolveAuthenticatedUser(auth);
 
         List<Profile> profiles = profileRepository.findByUser(user);
+        if (profiles.isEmpty()) {
+            Profile defaultProfile = new Profile();
+            defaultProfile.setUser(user);
+            String name = (user.getName() != null && !user.getName().isBlank())
+                    ? user.getName().trim()
+                    : "Primary";
+            if (name.contains(" ")) {
+                name = name.split(" ")[0];
+            }
+            if (name.length() > 25) {
+                name = name.substring(0, 25);
+            }
+            defaultProfile.setProfileName(name);
+            profileRepository.save(defaultProfile);
+            profiles = List.of(defaultProfile);
+        }
+
         List<ProfileDTO> dtos = profiles.stream().map(this::toDTO).toList();
 
         return new ProfileResponse(dtos, dtos.size(), MAX_PROFILES, dtos.size() < MAX_PROFILES);
