@@ -26,7 +26,7 @@ RUN mvn clean package -DskipTests -q
 FROM eclipse-temurin:21-jre-jammy
 WORKDIR /app
 
-# 🎬 CRITICAL: Install FFmpeg — without this, video chunking WILL crash
+# CRITICAL: Install FFmpeg — without this, video chunking WILL crash
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ffmpeg && \
     apt-get clean && \
@@ -36,12 +36,12 @@ RUN apt-get update && \
 # (matches java.io.tmpdir + /PulseStream in ContentServiceImpl.java)
 RUN mkdir -p /tmp/PulseStream && chmod 777 /tmp/PulseStream
 
-#  Copy the compiled JAR from Stage 1
+# Copy the compiled JAR from Stage 1
 COPY --from=build /app/target/streaming-platform-0.0.1-SNAPSHOT.jar app.jar
 
-#  Expose the Spring Boot default port
+# Expose the Spring Boot default port
 EXPOSE 8080
 
-# Run the app with production-ready JVM flags for VM deployment (24GB RAM ready)
-ENV JAVA_OPTS="-Xmx4g -XX:+UseG1GC"
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -Djava.io.tmpdir=/tmp -jar app.jar"]
+# Run the app with JVM memory limits tuned for the 4 GB Azure VM
+ENV JAVA_OPTS="-Xms128m -Xmx640m -XX:+UseG1GC"
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -Djava.io.tmpdir=/tmp -jar app.jar"]
