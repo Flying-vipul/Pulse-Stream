@@ -92,7 +92,7 @@ public class AdminContentController {
     public ResponseEntity<?> uploadEpisode(
             @PathVariable Long seasonId,
             @RequestPart("episodeDetails") EpisodeDTO episodeDTO,
-            @RequestPart(value = "video", required = true) MultipartFile video) {
+            @RequestPart(value = "video", required = false) MultipartFile video) {
 
         try {
             Object savedEpisode = contentService.uploadEpisode(seasonId, episodeDTO, video);
