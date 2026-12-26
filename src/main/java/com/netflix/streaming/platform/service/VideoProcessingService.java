@@ -11,7 +11,9 @@ import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 
 @Service
@@ -39,14 +41,18 @@ public class VideoProcessingService {
         // 2. Start FFmpeg
         Process process = getProcess(inputFilePath, outputDirectory);
 
-        // 3. Read FFmpeg output
+        // 3. Drain FFmpeg output so OS pipe buffer never blocks; retain tail lines for error diagnostics
+        Deque<String> recentLines = new ArrayDeque<>();
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream()))) {
 
             String line;
-
             while ((line = reader.readLine()) != null) {
-                System.out.println("[FFmpeg Worker] " + line);
+                log.debug("[FFmpeg Worker] {}", line);
+                if (recentLines.size() >= 15) {
+                    recentLines.removeFirst();
+                }
+                recentLines.addLast(line);
             }
         }
 
@@ -54,8 +60,11 @@ public class VideoProcessingService {
         int exitCode = process.waitFor();
 
         if (exitCode != 0) {
+            String errorTail = String.join(" | ", recentLines);
+            log.error("FFmpeg exited with code {}. Last output: {}", exitCode, errorTail);
             throw new RuntimeException(
                     "FFmpeg processing failed with exit code: " + exitCode
+                            + (errorTail.isBlank() ? "" : " — " + errorTail)
             );
         }
 
@@ -66,9 +75,16 @@ public class VideoProcessingService {
             String inputFilePath,
             String outputDirectory
     ) throws IOException {
+        boolean hasAudio = hasAudioStream(inputFilePath);
+        List<String> command = buildFfmpegCommand(inputFilePath, outputDirectory, hasAudio);
+        ProcessBuilder processBuilder = new ProcessBuilder(command);
+        processBuilder.redirectErrorStream(true);
+        return processBuilder.start();
+    }
 
+    List<String> buildFfmpegCommand(String inputFilePath, String outputDirectory, boolean hasAudio) {
         String encoder = getOrResolveEncoder();
-        log.info("Starting FFmpeg HLS transcode using video encoder: {}", encoder);
+        log.info("Starting FFmpeg HLS transcode (encoder: {}, audioStreamPresent: {})", encoder, hasAudio);
 
         String segmentPattern =
                 outputDirectory + "/stream_%v_segment_%03d.ts";
@@ -83,15 +99,13 @@ public class VideoProcessingService {
         command.add("-i");
         command.add(inputFilePath);
 
-        // MAP INPUT TO 3 VIDEO + AUDIO VARIANTS
-        command.add("-map"); command.add("0:v:0");
-        command.add("-map"); command.add("0:a:0");
-
-        command.add("-map"); command.add("0:v:0");
-        command.add("-map"); command.add("0:a:0");
-
-        command.add("-map"); command.add("0:v:0");
-        command.add("-map"); command.add("0:a:0");
+        // MAP INPUT TO 3 VIDEO VARIANTS (PLUS AUDIO IF PRESENT)
+        for (int i = 0; i < 3; i++) {
+            command.add("-map"); command.add("0:v:0");
+            if (hasAudio) {
+                command.add("-map"); command.add("0:a:0");
+            }
+        }
 
         // VIDEO ENCODER
         command.add("-c:v");
@@ -102,12 +116,14 @@ public class VideoProcessingService {
             command.add("-preset");
             command.add(configuredPreset != null && !configuredPreset.isBlank() ? configuredPreset : "veryfast");
             command.add("-threads");
-            command.add("0"); // auto-detect all available CPU cores (e.g. 4 OCPUs on OCI)
+            command.add("0"); // auto-detect all available CPU cores
         }
 
-        // Audio remains CPU-based AAC encoding
-        command.add("-c:a"); command.add("aac");
-        command.add("-ar"); command.add("48000");
+        // Audio remains CPU-based AAC encoding when an audio stream exists
+        if (hasAudio) {
+            command.add("-c:a"); command.add("aac");
+            command.add("-ar"); command.add("48000");
+        }
 
         // GOP / KEYFRAME SETTINGS
         command.add("-keyint_min"); command.add("48");
@@ -119,21 +135,21 @@ public class VideoProcessingService {
         command.add("-b:v:0"); command.add("5000k");
         command.add("-maxrate:v:0"); command.add("5300k");
         command.add("-bufsize:v:0"); command.add("7500k");
-        command.add("-b:a:0"); command.add("192k");
+        if (hasAudio) { command.add("-b:a:0"); command.add("192k"); }
 
         // 720p
         command.add("-filter:v:1"); command.add("scale=-2:720");
         command.add("-b:v:1"); command.add("2800k");
         command.add("-maxrate:v:1"); command.add("3000k");
         command.add("-bufsize:v:1"); command.add("4200k");
-        command.add("-b:a:1"); command.add("128k");
+        if (hasAudio) { command.add("-b:a:1"); command.add("128k"); }
 
         // 480p
         command.add("-filter:v:2"); command.add("scale=-2:480");
         command.add("-b:v:2"); command.add("1400k");
         command.add("-maxrate:v:2"); command.add("1500k");
         command.add("-bufsize:v:2"); command.add("2100k");
-        command.add("-b:a:2"); command.add("96k");
+        if (hasAudio) { command.add("-b:a:2"); command.add("96k"); }
 
         // HLS
         command.add("-f"); command.add("hls");
@@ -150,15 +166,39 @@ public class VideoProcessingService {
         command.add("master.m3u8");
 
         command.add("-var_stream_map");
-        command.add("v:0,a:0 v:1,a:1 v:2,a:2");
+        command.add(hasAudio ? "v:0,a:0 v:1,a:1 v:2,a:2" : "v:0 v:1 v:2");
 
         // VARIANT PLAYLISTS
         command.add(streamPlaylists);
 
-        ProcessBuilder processBuilder = new ProcessBuilder(command);
-        processBuilder.redirectErrorStream(true);
+        return command;
+    }
 
-        return processBuilder.start();
+    private boolean hasAudioStream(String inputFilePath) {
+        try {
+            Process process = new ProcessBuilder(
+                    "ffprobe", "-v", "error",
+                    "-select_streams", "a",
+                    "-show_entries", "stream=index",
+                    "-of", "csv=p=0",
+                    inputFilePath
+            ).redirectErrorStream(true).start();
+
+            boolean foundAudio = false;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (!line.trim().isEmpty()) {
+                        foundAudio = true;
+                    }
+                }
+            }
+            int exitCode = process.waitFor();
+            return exitCode == 0 && foundAudio;
+        } catch (Exception e) {
+            log.warn("Could not probe audio streams via ffprobe ({}). Assuming audio stream exists.", e.getMessage());
+            return true;
+        }
     }
 
     private String getOrResolveEncoder() {
