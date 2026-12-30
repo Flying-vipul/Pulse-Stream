@@ -4,14 +4,17 @@ import com.netflix.streaming.platform.exceptions.APIException;
 import com.netflix.streaming.platform.exceptions.ResourceNotFoundException;
 import com.netflix.streaming.platform.model.Content;
 import com.netflix.streaming.platform.model.Episode;
+import com.netflix.streaming.platform.model.Genre;
 import com.netflix.streaming.platform.model.Season;
 import com.netflix.streaming.platform.model.User;
 import com.netflix.streaming.platform.payload.ContentDTO;
 import com.netflix.streaming.platform.payload.ContentResponse;
 import com.netflix.streaming.platform.payload.EpisodeDTO;
+import com.netflix.streaming.platform.payload.GenreDTO;
 import com.netflix.streaming.platform.payload.SeasonDTO;
 import com.netflix.streaming.platform.repositories.ContentRepository;
 import com.netflix.streaming.platform.repositories.EpisodeRepository;
+import com.netflix.streaming.platform.repositories.GenreRepository;
 import com.netflix.streaming.platform.repositories.SeasonRepository;
 import com.netflix.streaming.platform.repositories.UserRepository;
 import org.modelmapper.ModelMapper;
@@ -29,10 +32,15 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
+import static com.netflix.streaming.platform.model.MediaType.MOVIE;
 import static com.netflix.streaming.platform.model.MediaType.TV_SHOW;
 
 @Service
@@ -48,6 +56,9 @@ public class ContentServiceImpl implements ContentService {
 
     @Autowired
     private EpisodeRepository episodeRepository;
+
+    @Autowired(required = false)
+    private GenreRepository genreRepository;
 
     @Autowired
     private ModelMapper modelMapper;
@@ -121,10 +132,62 @@ public class ContentServiceImpl implements ContentService {
         return mapToContentDTO(content);
     }
 
-    private ContentDTO mapToContentDTO(Content content) {
+    private ContentDTO toBasicContentDTO(Content content) {
         ContentDTO dto = modelMapper.map(content, ContentDTO.class);
         dto.setThumbnailUrl(constructImageUrl(content.getThumbnailUrl()));
         dto.setBannerUrl(constructImageUrl(content.getBannerUrl()));
+        if (content.getGenres() != null && !content.getGenres().isEmpty()) {
+            String joinedGenres = content.getGenres().stream()
+                    .map(Genre::getName)
+                    .filter(name -> name != null && !name.isBlank())
+                    .sorted()
+                    .collect(Collectors.joining(", "));
+            if (!joinedGenres.isBlank()) {
+                dto.setGenre(joinedGenres);
+            }
+        }
+        return dto;
+    }
+
+    private void attachGenres(Content content, ContentDTO dto) {
+        if (genreRepository == null || dto == null) {
+            return;
+        }
+        Map<String, String> uniqueNames = new LinkedHashMap<>();
+        if (dto.getGenre() != null && !dto.getGenre().isBlank()) {
+            for (String raw : dto.getGenre().split("[,/]")) {
+                String trimmed = raw.trim();
+                if (!trimmed.isEmpty()) {
+                    uniqueNames.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+                }
+            }
+        }
+        if (dto.getGenres() != null) {
+            for (GenreDTO genreDTO : dto.getGenres()) {
+                if (genreDTO != null && genreDTO.getName() != null && !genreDTO.getName().isBlank()) {
+                    String trimmed = genreDTO.getName().trim();
+                    uniqueNames.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+                }
+            }
+        }
+        if (uniqueNames.isEmpty()) {
+            return;
+        }
+
+        Set<Genre> attached = new HashSet<>();
+        for (String name : uniqueNames.values()) {
+            Genre genre = genreRepository.findByNameIgnoreCase(name).orElseGet(() -> {
+                Genre created = new Genre();
+                created.setName(name);
+                return genreRepository.save(created);
+            });
+            attached.add(genre);
+        }
+        content.setGenres(attached);
+    }
+
+    private ContentDTO mapToContentDTO(Content content) {
+        ContentDTO dto = toBasicContentDTO(content);
 
         if (content.getSeasons() != null && !content.getSeasons().isEmpty()) {
             List<SeasonDTO> seasonDTOs = content.getSeasons().stream().map(season -> {
@@ -146,12 +209,7 @@ public class ContentServiceImpl implements ContentService {
     // ── Shared helper: turns a Page<Content> into a ContentResponse ──────────
     private ContentResponse buildContentResponse(Page<Content> pageContent) {
         List<ContentDTO> contentDTOs = pageContent.getContent().stream()
-                .map(content -> {
-                    ContentDTO dto = modelMapper.map(content, ContentDTO.class);
-                    dto.setThumbnailUrl(constructImageUrl(content.getThumbnailUrl()));
-                    dto.setBannerUrl(constructImageUrl(content.getBannerUrl()));
-                    return dto;
-                })
+                .map(this::toBasicContentDTO)
                 .toList();
 
         ContentResponse contentResponse = new ContentResponse();
@@ -170,8 +228,12 @@ public class ContentServiceImpl implements ContentService {
 
         // 1. Map the incoming DTO to a raw Database Entity
         Content content = modelMapper.map(contentDTO, Content.class);
-        content.setContentType(com.netflix.streaming.platform.model.MediaType.MOVIE);
+        content.setContentType(MOVIE);
         content.setActive(true);
+        if (content.getVideoUrl() != null) {
+            content.setVideoUrl(content.getVideoUrl().trim());
+        }
+        attachGenres(content, contentDTO);
 
         // 2. Upload poster & banner images → Cloudinary CDN
         if (poster != null && !poster.isEmpty()) {
@@ -220,13 +282,12 @@ public class ContentServiceImpl implements ContentService {
             }
 
             log.info(" Local temp files completely cleaned up.");
+        } else if (savedContent.getVideoUrl() == null || savedContent.getVideoUrl().isBlank()) {
+            throw new APIException("Either a master video file or an existing stream URL is required.");
         }
 
         // 5. Return the response DTO
-        ContentDTO responseDTO = modelMapper.map(savedContent, ContentDTO.class);
-        responseDTO.setThumbnailUrl(constructImageUrl(savedContent.getThumbnailUrl()));
-        responseDTO.setBannerUrl(constructImageUrl(savedContent.getBannerUrl()));
-        return responseDTO;
+        return toBasicContentDTO(savedContent);
     }
 
     @Override
@@ -234,6 +295,7 @@ public class ContentServiceImpl implements ContentService {
         Content content = modelMapper.map(contentDTO, Content.class);
         content.setContentType(TV_SHOW); // Set to SERIES
         content.setActive(true);
+        attachGenres(content, contentDTO);
 
         // Upload images
         if (poster != null && !poster.isEmpty()) {
@@ -246,10 +308,7 @@ public class ContentServiceImpl implements ContentService {
         // Save shell (No video processing here!)
         Content savedContent = contentRepository.save(content);
 
-        ContentDTO responseDTO = modelMapper.map(savedContent, ContentDTO.class);
-        responseDTO.setThumbnailUrl(constructImageUrl(savedContent.getThumbnailUrl()));
-        responseDTO.setBannerUrl(constructImageUrl(savedContent.getBannerUrl()));
-        return responseDTO;
+        return toBasicContentDTO(savedContent);
     }
 
     @Override
@@ -277,13 +336,19 @@ public class ContentServiceImpl implements ContentService {
                 .orElseThrow(() -> new RuntimeException("Season not found with id: " + seasonId));
 
         // 2. Map DTO → Entity and save to get the generated episode ID
+        boolean hasVideoFile = videoFile != null && !videoFile.isEmpty();
+        String reusedUrl = episodeDTO.getVideoUrl() != null ? episodeDTO.getVideoUrl().trim() : "";
+        if (!hasVideoFile && reusedUrl.isEmpty()) {
+            throw new APIException("Either an episode video file or an existing stream URL is required.");
+        }
+
         Episode episode = modelMapper.map(episodeDTO, Episode.class);
         episode.setSeason(season);
-        episode.setVideoUrl("uploading_to_azure...");
+        episode.setVideoUrl(hasVideoFile ? "uploading_to_azure..." : reusedUrl);
         Episode savedEpisode = episodeRepository.save(episode);
 
         // 3. ─── VIDEO PIPELINE: FFmpeg → Azure Blob ───────────────────────────
-        if (videoFile != null && !videoFile.isEmpty()) {
+        if (hasVideoFile) {
 
             // 3a. Save raw upload to local temp file for FFmpeg to read
             String tempMp4Path = fileService.uploadVideoLocally("temp_videos", videoFile);
