@@ -21,3 +21,8 @@ Thumbs.db
 # Docs & misc
 README.md
 *.md
+
+.env
+*.env
+.git
+target
