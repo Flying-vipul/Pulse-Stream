@@ -17,6 +17,7 @@ public class ContentDTO {
     private String bannerUrl;
     private String videoUrl;
     private Integer durationMinutes;
+    private String genre;
     private Set<GenreDTO> genres;
     private List<SeasonDTO> seasons;
 }
