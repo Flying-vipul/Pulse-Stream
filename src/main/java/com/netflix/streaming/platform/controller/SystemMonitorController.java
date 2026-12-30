@@ -12,41 +12,60 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
 @RestController
 @RequestMapping("/api/admin/system")
+@PreAuthorize("hasRole('ADMIN')")
 public class SystemMonitorController {
 
-    // The exact path we are monitoring
-    private final String STORAGE_PATH = "C:/Users/Vipul/Videos/PulseStream/";
+    private static Path resolveTempVaultPath() {
+        return Paths.get(System.getProperty("java.io.tmpdir"), "PulseStream");
+    }
 
     @GetMapping("/storage")
-    // @PreAuthorize("hasRole('ADMIN')") // Uncomment if you are using strict role-based access
     public ResponseEntity<Map<String, Object>> getStorageStats() {
         Map<String, Object> stats = new HashMap<>();
-        File storageFolder = new File(STORAGE_PATH);
+        Path vaultPath = resolveTempVaultPath();
+        File spaceTarget = resolveExistingDirectoryForDiskStats(vaultPath);
 
-        // 1. Get entire C: Drive limits
-        long totalSpace = storageFolder.getTotalSpace();
-        long freeSpace = storageFolder.getFreeSpace();
+        long totalSpace = spaceTarget.getTotalSpace();
+        long freeSpace = spaceTarget.getFreeSpace();
+        long pulseStreamUsage = calculateDirectorySize(vaultPath);
 
-        // 2. Calculate exactly how much space PulseStream is taking
-        long pulseStreamUsage = calculateDirectorySize(Paths.get(STORAGE_PATH));
+        double usagePercent = totalSpace > 0
+                ? ((double) pulseStreamUsage / totalSpace) * 100.0
+                : 0.0;
 
-        // 3. Format to Gigabytes (GB) for the frontend
+        String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String driveLabel = osName.contains("win")
+                ? "Host Temp Storage"
+                : "VM Temp Vault (/tmp/PulseStream)";
+
+        stats.put("driveLabel", driveLabel);
         stats.put("driveTotalGB", formatToGB(totalSpace));
         stats.put("driveFreeGB", formatToGB(freeSpace));
         stats.put("pulseStreamUsageGB", formatToGB(pulseStreamUsage));
-        stats.put("usagePercentage", String.format("%.1f", ((double) pulseStreamUsage / totalSpace) * 100));
+        stats.put("usagePercentage", String.format(Locale.US, "%.1f", usagePercent));
 
         return ResponseEntity.ok(stats);
     }
 
-    // Helper method to recursively count file sizes
+    private File resolveExistingDirectoryForDiskStats(Path vaultPath) {
+        if (Files.exists(vaultPath)) {
+            return vaultPath.toFile();
+        }
+        Path tmpDir = Paths.get(System.getProperty("java.io.tmpdir"));
+        if (Files.exists(tmpDir)) {
+            return tmpDir.toFile();
+        }
+        return new File("/");
+    }
+
     private long calculateDirectorySize(Path path) {
-        if (!Files.exists(path)) return 0;
+        if (!Files.exists(path)) return 0L;
 
         try (Stream<Path> walk = Files.walk(path)) {
             return walk.filter(Files::isRegularFile)
@@ -59,12 +78,10 @@ public class SystemMonitorController {
                     })
                     .sum();
         } catch (IOException e) {
-            System.err.println("Failed to calculate storage size: " + e.getMessage());
-            return 0;
+            return 0L;
         }
     }
 
-    // Helper method to convert raw bytes to Gigabytes with 2 decimal places
     private double formatToGB(long bytes) {
         return Math.round((bytes / (1024.0 * 1024.0 * 1024.0)) * 100.0) / 100.0;
     }
